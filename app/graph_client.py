@@ -39,7 +39,7 @@ def _incoming_bearer_token() -> Optional[str]:
         if request is None:
             return None
         auth_header = request.headers.get("authorization", "")
-    except LookupError:
+    except (LookupError, ValueError, AttributeError):
         # No active request context (e.g. called outside a real tool invocation)
         return None
     if not auth_header.lower().startswith("bearer "):
@@ -53,10 +53,15 @@ class GraphClient:
 
     async def _auth_headers(self) -> dict:
         incoming = _incoming_bearer_token()
-        # The static MCP_SHARED_SECRET is a server-access lock, not a Graph
-        # token — if that's what came in (local/Inspector mode), ignore it
-        # here and fall back to the cached service-account token instead.
-        if incoming and incoming != settings.mcp_shared_secret:
+        # The static MCP_SHARED_SECRET or local Inspector tokens (e.g. 'dev') are server-access
+        # locks, not Microsoft Graph tokens. Only forward incoming if it is a real Graph JWT (starts with 'ey').
+        # Otherwise, fall back to the cached service-account token from auth_manager.
+        if (
+            incoming
+            and incoming != settings.mcp_shared_secret
+            and (settings.mcp_shared_secret and incoming != settings.mcp_shared_secret)
+            and incoming.startswith("ey")
+        ):
             return {"Authorization": f"Bearer {incoming}"}
         token = auth_manager.get_access_token()
         return {"Authorization": f"Bearer {token}"}
@@ -103,29 +108,35 @@ class GraphClient:
             return resp.json()
         return {"content_bytes": resp.content, "content_type": ctype}
 
-    async def get(self, path: str, params: Optional[dict] = None) -> Any:
-        return await self.request("GET", path, params=params)
+    async def get(self, path: str, params: Optional[dict] = None, extra_headers: Optional[dict] = None) -> Any:
+        return await self.request("GET", path, params=params, extra_headers=extra_headers)
 
-    async def get_paginated(self, path: str, params: Optional[dict] = None, max_items: int = 50) -> list:
+    async def get_paginated(
+        self,
+        path: str,
+        params: Optional[dict] = None,
+        max_items: int = 50,
+        extra_headers: Optional[dict] = None,
+    ) -> list:
         """Follows @odata.nextLink until max_items is reached or pages run out."""
         items: list = []
         url = path
         current_params = params
         while url and len(items) < max_items:
-            data = await self.request("GET", url, params=current_params)
+            data = await self.request("GET", url, params=current_params, extra_headers=extra_headers)
             items.extend(data.get("value", []))
             url = data.get("@odata.nextLink")
             current_params = None  # nextLink already encodes params
         return items[:max_items]
 
-    async def post(self, path: str, json_body: Optional[Any] = None) -> Any:
-        return await self.request("POST", path, json_body=json_body)
+    async def post(self, path: str, json_body: Optional[Any] = None, extra_headers: Optional[dict] = None) -> Any:
+        return await self.request("POST", path, json_body=json_body, extra_headers=extra_headers)
 
-    async def patch(self, path: str, json_body: Optional[Any] = None) -> Any:
-        return await self.request("PATCH", path, json_body=json_body)
+    async def patch(self, path: str, json_body: Optional[Any] = None, extra_headers: Optional[dict] = None) -> Any:
+        return await self.request("PATCH", path, json_body=json_body, extra_headers=extra_headers)
 
-    async def delete(self, path: str) -> Any:
-        return await self.request("DELETE", path)
+    async def delete(self, path: str, extra_headers: Optional[dict] = None) -> Any:
+        return await self.request("DELETE", path, extra_headers=extra_headers)
 
     async def put_bytes(self, path: str, content: bytes, content_type: str = "application/octet-stream") -> Any:
         return await self.request("PUT", path, content=content, extra_headers={"Content-Type": content_type})

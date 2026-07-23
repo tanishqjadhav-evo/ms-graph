@@ -83,6 +83,16 @@ async def auth_callback(request: Request):
     )
 
 
+async def auth_register(request: Request):
+    return JSONResponse(
+        {
+            "error": "unsupported_grant_type",
+            "error_description": "Dynamic OAuth client registration is not supported by this server. Please select None / Bearer Token auth in Inspector.",
+        },
+        status_code=400,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Bearer-secret protection for the MCP endpoint itself
 # ---------------------------------------------------------------------------
@@ -122,6 +132,7 @@ def build_app() -> Starlette:
         Route("/auth/login", auth_login, methods=["GET"]),
         Route("/auth/callback", auth_callback, methods=["GET"]),
         Route("/auth/status", auth_status, methods=["GET"]),
+        Route("/register", auth_register, methods=["POST", "GET"]),
     ]
 
     app = Starlette(
