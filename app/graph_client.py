@@ -1,8 +1,15 @@
 """
 Thin async wrapper around the Microsoft Graph REST API (v1.0).
 
-Every call fetches a fresh (silently-refreshed) access token from the
-auth manager, so callers never have to deal with tokens directly.
+Token resolution order for every call:
+  1. A per-request Microsoft Graph access token forwarded by the MCP client
+     in the `Authorization: Bearer <token>` header of the current tool call.
+     This is how Gemini Enterprise's own OAuth flow (configured against
+     Entra ID directly) supplies a *different user's* token on every call —
+     true per-user identity, no shared account involved.
+  2. If no such token is present (e.g. MCP Inspector / local testing using
+     the static MCP_SHARED_SECRET), fall back to the single cached
+     service-account token from `auth_manager` (the `/auth/login` flow).
 """
 import logging
 from typing import Any, Optional
@@ -10,6 +17,8 @@ from typing import Any, Optional
 import httpx
 
 from .auth import auth_manager
+from .config import settings
+from .mcp_instance import mcp  # FastMCP instance; used only for get_context()
 
 logger = logging.getLogger("graph_mcp.graph")
 
@@ -22,11 +31,33 @@ class GraphAPIError(RuntimeError):
         self.status_code = status_code
 
 
+def _incoming_bearer_token() -> Optional[str]:
+    """Returns the raw bearer token the current tool call arrived with, if any."""
+    try:
+        ctx = mcp.get_context()
+        request = ctx.request_context.request
+        if request is None:
+            return None
+        auth_header = request.headers.get("authorization", "")
+    except LookupError:
+        # No active request context (e.g. called outside a real tool invocation)
+        return None
+    if not auth_header.lower().startswith("bearer "):
+        return None
+    return auth_header.split(" ", 1)[1].strip()
+
+
 class GraphClient:
     def __init__(self):
-        self._client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+        self._client = httpx.AsyncClient(timeout=30.0)
 
     async def _auth_headers(self) -> dict:
+        incoming = _incoming_bearer_token()
+        # The static MCP_SHARED_SECRET is a server-access lock, not a Graph
+        # token — if that's what came in (local/Inspector mode), ignore it
+        # here and fall back to the cached service-account token instead.
+        if incoming and incoming != settings.mcp_shared_secret:
+            return {"Authorization": f"Bearer {incoming}"}
         token = auth_manager.get_access_token()
         return {"Authorization": f"Bearer {token}"}
 
@@ -72,22 +103,16 @@ class GraphClient:
             return resp.json()
         return {"content_bytes": resp.content, "content_type": ctype}
 
-    async def get(self, path: str, params: Optional[dict] = None, extra_headers: Optional[dict] = None) -> Any:
-        return await self.request("GET", path, params=params, extra_headers=extra_headers)
+    async def get(self, path: str, params: Optional[dict] = None) -> Any:
+        return await self.request("GET", path, params=params)
 
-    async def get_paginated(
-        self,
-        path: str,
-        params: Optional[dict] = None,
-        max_items: int = 50,
-        extra_headers: Optional[dict] = None,
-    ) -> list:
+    async def get_paginated(self, path: str, params: Optional[dict] = None, max_items: int = 50) -> list:
         """Follows @odata.nextLink until max_items is reached or pages run out."""
         items: list = []
         url = path
         current_params = params
         while url and len(items) < max_items:
-            data = await self.request("GET", url, params=current_params, extra_headers=extra_headers)
+            data = await self.request("GET", url, params=current_params)
             items.extend(data.get("value", []))
             url = data.get("@odata.nextLink")
             current_params = None  # nextLink already encodes params

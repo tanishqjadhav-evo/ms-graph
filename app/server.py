@@ -20,29 +20,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import TransportSecuritySettings
-
 from .auth import auth_manager
 from .config import settings
+from .mcp_instance import mcp
 from .tools import calendar, mail, files, teams, directory
 
 logging.basicConfig(level=settings.log_level)
 logger = logging.getLogger("graph_mcp.server")
-
-mcp = FastMCP(
-    name="microsoft-365-graph",
-    instructions=(
-        "Tools for reading and acting on a signed-in Microsoft 365 user's "
-        "Outlook calendar, mail, OneDrive files, Teams chats/channels, and "
-        "directory information via Microsoft Graph. Call get_my_profile "
-        "first if you need to confirm which account is connected."
-    ),
-    streamable_http_path="/mcp",
-    json_response=False,   # keep SSE-style streaming responses
-    stateless_http=True,   # safe for Cloud Run's multi-instance autoscaling
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-)
 
 # Register all tool groups
 calendar.register(mcp)
@@ -104,20 +88,28 @@ async def auth_callback(request: Request):
 # ---------------------------------------------------------------------------
 
 class BearerSecretMiddleware(BaseHTTPMiddleware):
-    """Requires `Authorization: Bearer <MCP_SHARED_SECRET>` on /mcp requests.
+    """Requires *some* `Authorization: Bearer <token>` on /mcp requests.
 
-    This is separate from the Microsoft delegated-user OAuth flow above:
-    it just stops random internet traffic from reaching your MCP tools.
-    Configure the same value in Gemini Enterprise's connector auth settings.
-    If MCP_SHARED_SECRET is left empty, this check is skipped (fine for
-    local dev, NOT recommended in production).
+    Two supported modes, both handled by this one check:
+
+    1. Local/Inspector testing: the token equals MCP_SHARED_SECRET exactly.
+       graph_client.py recognizes this and falls back to the single cached
+       service-account token from the /auth/login flow.
+
+    2. Gemini Enterprise (or any MCP client) configured with its own OAuth
+       against Entra ID directly: the token is a real, per-user Microsoft
+       Graph access token. This middleware does NOT validate it — it just
+       requires *a* bearer token be present. An invalid/expired token
+       simply fails later as a 401/403 from Microsoft Graph itself inside
+       graph_client.py, which surfaces as a clear tool-call error rather
+       than being silently blocked here. Real validation of the token's
+       signature/audience happens at Microsoft's end, not this server's.
     """
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/mcp") and settings.mcp_shared_secret:
+        if request.url.path.startswith("/mcp"):
             auth_header = request.headers.get("authorization", "")
-            expected = f"Bearer {settings.mcp_shared_secret}"
-            if not secrets.compare_digest(auth_header, expected):
+            if not auth_header.lower().startswith("bearer ") or not auth_header[7:].strip():
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
         return await call_next(request)
 
